@@ -3,6 +3,7 @@
 #if PYXIS_HEALTH_ENABLE
 
 #include <stdatomic.h>
+#include <stddef.h>
 #include <limits.h>
 #include "app_freertos.h"
 #include "main.h"
