@@ -35,6 +35,8 @@ set(MODBUS_AUTOBAUD_V2_FRAMING_ENABLE "0" CACHE STRING "Compile dormant M6 passi
 set(MODBUS_AUTOBAUD_V2_ENABLE "0" CACHE STRING "Enable nonblocking Titania-like on-demand V2 for baud selector 0 (0/1)")
 set(MODBUS_AUTOBAUD_V2_REACQUIRE_ENABLE "0" CACHE STRING "M9 opt-in recovery on repeated UART FE/PE; requires V2 (0/1)")
 set(MODBUS_G_TEST_HOOKS "0" CACHE STRING "Enable Milestone G software qualification hooks (0/1)")
+set(PYXIS_HEALTH_ENABLE "0" CACHE STRING "VR-M1: enable independent system health supervisor and read-only diagnostics (0/1)")
+set(PYXIS_HEALTH_RESET_ENABLE "0" CACHE STRING "VR-M1: permit supervised MCU software reset after persistent runtime fault (0/1)")
 set(MODBUS_PYXIS_DMA_ABSOLUTE "0" CACHE STRING "Pyxis absolute-position DMA transport (0=baseline, 1=next milestone)")
 set(MODBUS_PYXIS_HW_RTO "0" CACHE STRING "Pyxis USART receiver-timeout framing (0=off, 1=on)")
 set(MODBUS_PYXIS_TX_IT "1" CACHE STRING "Pyxis interrupt-driven TX (0=blocking, 1=IT)")
@@ -227,6 +229,23 @@ if(MODBUS_AUTOBAUD_V2_REACQUIRE_ENABLE STREQUAL "1")
     )
 endif()
 
+# VR-M1: opt-in only; the nonblocking V2 Modbus owner avoids treating intentional
+# legacy startup autobaud waits as stalled tasks.
+if(NOT PYXIS_HEALTH_ENABLE MATCHES "^[01]$" OR NOT PYXIS_HEALTH_RESET_ENABLE MATCHES "^[01]$")
+    message(FATAL_ERROR "Pyxis health switches must be 0 or 1")
+endif()
+if(PYXIS_HEALTH_RESET_ENABLE STREQUAL "1" AND NOT PYXIS_HEALTH_ENABLE STREQUAL "1")
+    message(FATAL_ERROR "Supervised reset requires the health supervisor")
+endif()
+if(PYXIS_HEALTH_ENABLE STREQUAL "1")
+    if(NOT MODBUS_ENGINE_ACTIVE STREQUAL "1" OR NOT MODBUS_AUTOBAUD_V2_ENABLE STREQUAL "1")
+        message(FATAL_ERROR "VR-M1 qualification requires the custom Modbus V2 runtime")
+    endif()
+    target_sources(${CMAKE_PROJECT_NAME} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/App/Application/Tasks/system_health.c
+    )
+endif()
+
 # Add include paths
 target_include_directories(${PROJECT_NAME} PRIVATE
     # Core & HAL
@@ -307,6 +326,8 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     MODBUS_AUTOBAUD_V2_ENABLE=${MODBUS_AUTOBAUD_V2_ENABLE}
     MODBUS_AUTOBAUD_V2_REACQUIRE_ENABLE=${MODBUS_AUTOBAUD_V2_REACQUIRE_ENABLE}
     MODBUS_G_TEST_HOOKS=${MODBUS_G_TEST_HOOKS}
+    PYXIS_HEALTH_ENABLE=${PYXIS_HEALTH_ENABLE}
+    PYXIS_HEALTH_RESET_ENABLE=${PYXIS_HEALTH_RESET_ENABLE}
     MODBUS_PYXIS_DMA_ABSOLUTE=${MODBUS_PYXIS_DMA_ABSOLUTE}
     MODBUS_PYXIS_HW_RTO=${MODBUS_PYXIS_HW_RTO}
     MODBUS_PYXIS_TX_IT=${MODBUS_PYXIS_TX_IT}
