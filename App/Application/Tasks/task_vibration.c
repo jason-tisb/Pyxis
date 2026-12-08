@@ -1,4 +1,5 @@
 #include "task_vibration.h"
+#include "system_health.h"
 
 #include <stddef.h>
 #include <stdbool.h>
@@ -55,6 +56,7 @@ typedef enum {
     VIB_PROCESS_PROGRESS_NONE = 0,
     VIB_PROCESS_PROGRESS_PARTIAL,
     VIB_PROCESS_PROGRESS_FRAME_READY,
+    VIB_PROCESS_PROGRESS_PUBLISH_BLOCKED,
     VIB_PROCESS_PROGRESS_ERROR
 } VibrationProcessProgress_t;
 
@@ -92,6 +94,7 @@ static void vibration_publish_temperature(int16_t temperature_x10)
 
     MODBUS_INPUT_REGS[MB_REG_TEMPERATURE] = (USHORT)temperature_x10;
     (void)osMutexRelease(regbuf_mtx);
+    PyxisHealth_Mark(PYXIS_HEALTH_TEMP_PUBLISH);
 }
 
 static void vibration_service_temperature(void)
@@ -136,6 +139,7 @@ static void vibration_service_temperature(void)
     g_iis3dwb_temperature_last_success_tick = now;
     ++g_iis3dwb_temperature_successes;
     g_iis3dwb_temperature_valid = true;
+    PyxisHealth_Mark(PYXIS_HEALTH_TEMP_READ);
     vibration_publish_temperature(temperature_x10);
 }
 #endif /* VIBRATION_TEMPERATURE_SERVICE_ENABLE */
@@ -276,9 +280,17 @@ static bool vibration_try_recover_sensor(void)
     }
 
     s_last_recovery_tick = now;
+    PyxisHealth_Mark(PYXIS_HEALTH_RECOVERY_ATTEMPT);
+    PyxisHealth_InvalidateMeasurements();
+#if PYXIS_HEALTH_ENABLE
+    g_iis3dwb_temperature_valid = false;
+#endif
     g_iis3dwb_sensor_ready = false;
     fft_sample_count = 0U;
     g_iis3dwb_sensor_ready = IIS3DWB_Sensor_Recover(&g_sensor);
+    if (g_iis3dwb_sensor_ready) {
+        PyxisHealth_Mark(PYXIS_HEALTH_RECOVERY_OK);
+    }
     return g_iis3dwb_sensor_ready;
 }
 
@@ -317,6 +329,7 @@ static inline VibrationProcessProgress_t processVibration(void)
         return VIB_PROCESS_PROGRESS_NONE;
     }
 
+    PyxisHealth_Mark(PYXIS_HEALTH_RAW);
     fft_sample_count = (uint16_t)(fft_sample_count + captured);
     if (fft_sample_count < FFT_LENGTH) {
         return VIB_PROCESS_PROGRESS_PARTIAL;
@@ -338,9 +351,18 @@ static inline VibrationProcessProgress_t processVibration(void)
     analysis_ctx.tach_state = &tach_state;
     analysis_ctx.shaft_freq_hz_override = (tach_state.valid != 0U) ? 0.0f : shaft_freq_from_config_hz(&vib_cfg);
 
+#if PYXIS_HEALTH_ENABLE
+    if (!VibrationAnalyzer_Analyze(raw_x, 'x', &analysis_ctx, &analysis_x, &shadow[0 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t)) ||
+        !VibrationAnalyzer_Analyze(raw_y, 'y', &analysis_ctx, &analysis_y, &shadow[1 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t)) ||
+        !VibrationAnalyzer_Analyze(raw_z, 'z', &analysis_ctx, &analysis_z, &shadow[2 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t))) {
+        return VIB_PROCESS_PROGRESS_ERROR;
+    }
+#else
     (void)VibrationAnalyzer_Analyze(raw_x, 'x', &analysis_ctx, &analysis_x, &shadow[0 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t));
     (void)VibrationAnalyzer_Analyze(raw_y, 'y', &analysis_ctx, &analysis_y, &shadow[1 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t));
     (void)VibrationAnalyzer_Analyze(raw_z, 'z', &analysis_ctx, &analysis_z, &shadow[2 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t));
+#endif
+    PyxisHealth_Mark(PYXIS_HEALTH_FFT);
 
     dominant_result = &analysis_x;
     if (analysis_y.vel_rms > dominant_result->vel_rms) {
@@ -364,7 +386,13 @@ static inline VibrationProcessProgress_t processVibration(void)
     snapshot.degradation_index = dominant_result->degradation_index;
     VibrationModule_ProcessSnapshot(&snapshot);
 
+#if PYXIS_HEALTH_ENABLE
+    if (regbuf_mtx == NULL || osMutexAcquire(regbuf_mtx, 20U) != osOK) {
+        return VIB_PROCESS_PROGRESS_PUBLISH_BLOCKED;
+    }
+#else
     osMutexAcquire(regbuf_mtx, osWaitForever);
+#endif
     MODBUS_INPUT_REGS[MB_REG_TEMPERATURE] = (USHORT)temperature_x10;
     write_u64_to_regs(MODBUS_INPUT_REGS, MB_REG_TIME_PREV_W0, time_prev - time_diff);
     write_u64_to_regs(MODBUS_INPUT_REGS, MB_REG_TIME_NOW_W0, time_now);
@@ -398,6 +426,7 @@ static inline VibrationProcessProgress_t processVibration(void)
     MODBUS_INPUT_REGS[MB_REG_ACTIVE_MACHINE_PROFILE] = (USHORT)vib_cfg.machine_profile;
     MODBUS_INPUT_REGS[MB_REG_AGING_FACTOR] = aging_factor_to_reg(dominant_result, &baseline);
     osMutexRelease(regbuf_mtx);
+    PyxisHealth_Mark(PYXIS_HEALTH_VIB_PUBLISH);
 
     return VIB_PROCESS_PROGRESS_FRAME_READY;
 }
@@ -465,6 +494,14 @@ void main_TaskVibration(void *argument)
 
         for (;;) {
             VibrationProcessProgress_t progress;
+            PyxisHealth_Mark(PYXIS_HEALTH_VIB_LOOP);
+
+            /* Only the task that owns the sensor bus may reinitialise it. */
+            if (PyxisHealth_SensorRecoveryRequested() && vibration_try_recover_sensor()) {
+                last_progress_tick = HAL_GetTick();
+                consecutive_failures = 0U;
+                consecutive_idle_loops = 0U;
+            }
 
 #if (VIBRATION_TEMPERATURE_SERVICE_ENABLE != 0U)
             vibration_service_temperature();
@@ -482,7 +519,8 @@ void main_TaskVibration(void *argument)
             }
 
             if (progress == VIB_PROCESS_PROGRESS_FRAME_READY ||
-                progress == VIB_PROCESS_PROGRESS_PARTIAL) {
+                progress == VIB_PROCESS_PROGRESS_PARTIAL ||
+                progress == VIB_PROCESS_PROGRESS_PUBLISH_BLOCKED) {
                 last_progress_tick = HAL_GetTick();
                 consecutive_failures = 0U;
                 consecutive_idle_loops = 0U;
