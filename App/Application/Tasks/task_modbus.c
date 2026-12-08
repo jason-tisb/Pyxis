@@ -1,4 +1,5 @@
 #include "task_modbus.h"
+#include "system_health.h"
 
 #include <stddef.h>
 
@@ -437,6 +438,10 @@ void main_TaskModbus(void *argument)
 #if !MODBUS_ENGINE_ACTIVE
         VibrationAdapterCommand_t vib_cmd;
 #endif
+#if PYXIS_HEALTH_ENABLE
+        /* Only the Modbus owner writes this block; no regbuf mutex is needed. */
+        PyxisHealth_WriteRegisters(&input_regs[PYXIS_REG_HEALTH_ADDR]);
+#endif
 #if !MODBUS_ENGINE_ACTIVE
         eMBPoll();
 #endif
@@ -515,6 +520,13 @@ void main_TaskModbus(void *argument)
         }
 #endif
 
+        PyxisHealth_Mark(PYXIS_HEALTH_MODBUS_LOOP);
+#if PYXIS_HEALTH_ENABLE
+        /* Idle/no master is legitimate; supervise transport service, not traffic. */
+        if (transport_ready && !ModbusEngineV2_IsFatal()) {
+            PyxisHealth_Mark(PYXIS_HEALTH_MODBUS_TRANSPORT);
+        }
+#endif
         osDelay(1U);
     }
 }
