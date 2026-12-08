@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "app_led.h"
+#include "system_health.h"
 #include "app_led_config.h"
 #include "user_mb_app.h"
 #include "sys_storage_partition.h"
@@ -114,6 +115,7 @@ void MX_FREERTOS_Init(void) {
 
   /* USER CODE BEGIN RTOS_THREADS */
   ledTaskHandle = osThreadNew(LED_ServiceTask, NULL, &ledTask_attributes);
+  PyxisHealth_Start();
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -175,6 +177,7 @@ static void LED_ServiceTask(void *argument)
       LED_Task_10ms();
 
       g_led_after_service++;
+      PyxisHealth_Mark(PYXIS_HEALTH_LED_LOOP);
     osDelay(LED_TASK_PERIOD_MS);
   }
 }
