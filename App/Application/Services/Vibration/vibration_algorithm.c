@@ -1,4 +1,5 @@
 #include "vibration_algorithm.h"
+#include "vibration_register_encoding.h"
 
 #include <stddef.h>
 
@@ -372,7 +373,7 @@ static float peak_density_and_sort(const float *vel_mag,
 
     for (uint16_t i = 0; i < ((RESULT_DATA_PER_AXIS - 10U) / 2U); ++i) {
         sorted_bins[i] = (USHORT)work_bins[i];
-        sorted_magnitudes[i] = (USHORT)clampf_local(work_mag[i], 0.0f, 65535.0f);
+        sorted_magnitudes[i] = PyxisVibration_EncodeU16(work_mag[i], PYXIS_VIB_VELOCITY_COUNTS_PER_MM_S);
     }
 
     return (float)peaks / (float)QUANTITY_USED_FFT_SAMPLE;
@@ -809,9 +810,9 @@ bool VibrationAnalyzer_Analyze(const float32_t *acc_time,
     legacy_result[1] = (USHORT)clampf_local(out_result->acc_peak_g * 1000.0f, 0.0f, 65535.0f);
     legacy_result[2] = (USHORT)clampf_local(out_result->acc_p2p_g * 1000.0f, 0.0f, 65535.0f);
     legacy_result[3] = (USHORT)clampf_local(out_result->crest_factor * 1000.0f, 0.0f, 65535.0f);
-    legacy_result[4] = (USHORT)clampf_local(out_result->vel_rms, 0.0f, 65535.0f);
-    legacy_result[5] = (USHORT)clampf_local(out_result->vel_peak, 0.0f, 65535.0f);
-    legacy_result[6] = (USHORT)clampf_local(out_result->disp_p2p, 0.0f, 65535.0f);
+    legacy_result[4] = PyxisVibration_EncodeU16(out_result->vel_rms, PYXIS_VIB_VELOCITY_COUNTS_PER_MM_S);
+    legacy_result[5] = PyxisVibration_EncodeU16(out_result->vel_peak, PYXIS_VIB_VELOCITY_COUNTS_PER_MM_S);
+    legacy_result[6] = PyxisVibration_EncodeU16(out_result->disp_p2p, PYXIS_VIB_DISPLACEMENT_COUNTS_PER_MM);
     legacy_result[7] = (USHORT)clampf_local(out_result->envelope_kurtosis * 100.0f, 0.0f, 65535.0f);
     legacy_result[8] = (USHORT)iso_analysis(out_result->vel_rms);
     legacy_result[9] = (USHORT)(out_result->fault_flags & 0xFFFFu);
