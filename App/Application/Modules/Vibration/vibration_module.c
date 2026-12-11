@@ -6,12 +6,15 @@
 
 #include <string.h>
 
-#define VIBRATION_BASELINE_SIGNATURE 0x56494242UL
+/* FFT velocity and normalized spectra are not comparable to pre-VI baselines.
+ * Invalidate legacy learned data on load; keep communication/configuration storage intact. */
+#define VIBRATION_BASELINE_SIGNATURE 0x56494243UL
 
 static VibConfig_t s_vib_cfg;
 static VibRecord_t s_vib_record;
 static VibrationBaseline_t s_vib_baseline;
 static VibrationTachState_t s_vib_tach;
+static volatile uint32_t s_monitor_generation;
 
 static bool vibration_persist_baseline(void)
 {
@@ -97,6 +100,7 @@ bool VibrationModule_ValidateConfig(const VibConfig_t* candidate_cfg)
 
 void VibrationModule_Init(void)
 {
+    ++s_monitor_generation;
     if (!Storage_Read(KV_KEY_VIBRATION_CFG, &s_vib_cfg, sizeof(s_vib_cfg))) {
         vibration_config_defaults(&s_vib_cfg);
         (void)Storage_Write(KV_KEY_VIBRATION_CFG, &s_vib_cfg, sizeof(VibConfig_t));
@@ -169,7 +173,10 @@ bool VibrationModule_CommitValidatedRuntimeConfig(const VibConfig_t* new_cfg)
     if (new_cfg == NULL) {
         return false;
     }
-    memcpy(&s_vib_cfg, new_cfg, sizeof(VibConfig_t));
+    if (memcmp(&s_vib_cfg, new_cfg, sizeof(VibConfig_t)) != 0) {
+        memcpy(&s_vib_cfg, new_cfg, sizeof(VibConfig_t));
+        ++s_monitor_generation;
+    }
     return true;
 }
 
@@ -216,9 +223,15 @@ bool VibrationModule_SaveBaseline(void)
 
 void VibrationModule_ResetBaseline(void)
 {
+    ++s_monitor_generation;
     memset(&s_vib_baseline, 0, sizeof(s_vib_baseline));
     s_vib_baseline.signature = VIBRATION_BASELINE_SIGNATURE;
     (void)vibration_persist_baseline();
+}
+
+uint32_t VibrationModule_GetMonitorGeneration(void)
+{
+    return s_monitor_generation;
 }
 
 void VibrationModule_GetTachState(VibrationTachState_t* out_tach)

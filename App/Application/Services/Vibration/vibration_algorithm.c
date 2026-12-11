@@ -2,6 +2,15 @@
 
 #include <stddef.h>
 
+_Static_assert(VIB_MONITOR_STABLE_FRAMES > 0U && VIB_MONITOR_STABLE_FRAMES <= UINT8_MAX,
+               "Stable frame count must fit its counter");
+_Static_assert(VIB_MONITOR_PERSIST_FRAMES > 0U && VIB_MONITOR_PERSIST_FRAMES <= UINT8_MAX,
+               "Persistence frame count must fit its counter");
+_Static_assert(VIB_MONITOR_TREND_WINDOW_FRAMES > 0U && VIB_MONITOR_TREND_WINDOW_FRAMES <= UINT8_MAX,
+               "Trend window frame count must fit its counter");
+_Static_assert(VIB_MONITOR_BASELINE_FRAMES > 0U && VIB_MONITOR_BASELINE_FRAMES <= UINT16_MAX,
+               "Baseline frame count must fit its counter");
+
 #if FFT_LENGTH == 16
 static const arm_cfft_instance_f32* fft_instance = &arm_cfft_sR_f32_len16;
 #elif FFT_LENGTH == 32
@@ -28,7 +37,7 @@ typedef struct {
     float unbalance_threshold;
     float misalignment_threshold;
     float looseness_threshold;
-    float bearing_threshold;
+    float bearing_threshold_mg; /* Single-sided envelope peak amplitude. */
     float gearmesh_threshold;
     float failure_weight;
 } VibrationProfileRule_t;
@@ -118,6 +127,66 @@ static float order_peak(const float *spec, float shaft_freq_hz, float order)
     return peak_near_frequency(spec, shaft_freq_hz * order, 1);
 }
 
+static bool bearing_frequency_resolved(float frequency_hz)
+{
+    /* Keep the +/-1-bin search clear of DC and below Nyquist. */
+    return isfinite(frequency_hz) && frequency_hz >= (3.0f * BIN_WIDTH) &&
+           frequency_hz <= ((FS * 0.5f) - BIN_WIDTH);
+}
+
+static bool bearing_peak_above_background(const float *env_mag, float frequency_hz,
+                                          float peak, float threshold)
+{
+    float background = 0.0f;
+    uint16_t count = 0U;
+
+    if (!bearing_frequency_resolved(frequency_hz) || peak <= threshold) {
+        return false;
+    }
+
+    int center = (int)lroundf(frequency_hz / BIN_WIDTH);
+    /* Exclude the peak and its leakage skirt; compare nearby positive bins. */
+    for (int offset = -6; offset <= 6; ++offset) {
+        int bin = center + offset;
+        if ((offset <= -3 || offset >= 3) && bin > 0 && bin <= (int)(FFT_LENGTH / 2U)) {
+            background += env_mag[bin];
+            ++count;
+        }
+    }
+    return count > 0U && peak > (3.0f * background / (float)count);
+}
+
+static void bearing_frequencies(const VibrationAnalysisContext_t *ctx,
+                                float shaft_freq_hz, float frequencies[4])
+{
+    if (ctx == NULL || ctx->config == NULL) {
+        frequencies[0] = g_bpfo;
+        frequencies[1] = g_bpfi;
+        frequencies[2] = g_bsf;
+        frequencies[3] = g_ftf;
+        return;
+    }
+
+    const VibConfig_t *cfg = ctx->config;
+    if (cfg->bearing_ball_count < 3U || cfg->bearing_ball_count > 32U ||
+        !isfinite(cfg->bearing_ball_size_mm) || cfg->bearing_ball_size_mm <= 0.0f ||
+        !isfinite(cfg->bearing_pitch_diameter_mm) ||
+        cfg->bearing_pitch_diameter_mm <= cfg->bearing_ball_size_mm ||
+        !isfinite(cfg->bearing_alpha_angle_deg) || cfg->bearing_alpha_angle_deg < 0.0f ||
+        cfg->bearing_alpha_angle_deg > 90.0f || !isfinite(shaft_freq_hz) || shaft_freq_hz <= 0.0f) {
+        memset(frequencies, 0, 4U * sizeof(float));
+        return;
+    }
+
+    /* Use this frame's speed, including tach updates, without changing globals. */
+    float ratio = cfg->bearing_ball_size_mm / cfg->bearing_pitch_diameter_mm;
+    float contact = ratio * cosf(cfg->bearing_alpha_angle_deg * (PI / 180.0f));
+    frequencies[0] = 0.5f * (float)cfg->bearing_ball_count * shaft_freq_hz * (1.0f - contact);
+    frequencies[1] = 0.5f * (float)cfg->bearing_ball_count * shaft_freq_hz * (1.0f + contact);
+    frequencies[2] = shaft_freq_hz * (1.0f - contact * contact) / (2.0f * ratio);
+    frequencies[3] = 0.5f * shaft_freq_hz * (1.0f - contact);
+}
+
 static void fft_magnitude_from_time(const float *input, float *output, float *fft_buffer)
 {
     for (uint16_t i = 0; i < FFT_LENGTH; ++i) {
@@ -133,13 +202,65 @@ static void fft_magnitude_from_time(const float *input, float *output, float *ff
 #endif
 }
 
-static void acceleration_spectrum_to_velocity(const float *acc_mag, float *vel_mag)
+static float velocity_from_acceleration_fft(VibrationAnalysisWorkspace_t *workspace,
+                                            const VibConfig_t *cfg)
 {
-    vel_mag[0] = 0.0f;
-    for (uint16_t i = 1; i < FFT_LENGTH; ++i) {
-        float freq = ((float)i * FS) / (float)FFT_LENGTH;
-        vel_mag[i] = (freq > 0.0f) ? ((acc_mag[i] / (2.0f * PI * freq)) * 1000.0f) : 0.0f;
+    float low_hz = 10.0f;
+    float high_hz = FS * 0.5f;
+    float hf_energy = 0.0f;
+    float *fft = workspace->fft_buffer;
+#if !defined(VB001)
+    memset(fft, 0, sizeof(workspace->fft_buffer));
+#endif
+    if (cfg != NULL && cfg->filter_low_pass_hz > cfg->filter_high_pass_hz) {
+        low_hz = fmaxf(low_hz, (float)cfg->filter_high_pass_hz);
+        high_hz = fminf(high_hz, (float)cfg->filter_low_pass_hz);
     }
+
+    memset(workspace->vel_mag, 0, sizeof(workspace->vel_mag));
+    memset(workspace->disp_time, 0, sizeof(workspace->disp_time));
+    fft[0] = fft[1] = fft[FFT_LENGTH] = fft[FFT_LENGTH + 1U] = 0.0f;
+    for (uint16_t i = 1U; i < FFT_LENGTH / 2U; ++i) {
+        float freq = (float)i * BIN_WIDTH;
+        float omega = 2.0f * PI * freq;
+        float re = fft[2U * i];
+        float im = fft[2U * i + 1U];
+        float acc_peak_g = workspace->acc_mag[i] * (2.0f / (float)FFT_LENGTH);
+        float scale = 9806.65f / omega; /* g -> mm/s^2, then divide by j*omega. */
+        if (freq < low_hz || freq > high_hz) {
+            re = im = 0.0f;
+            acc_peak_g = 0.0f;
+        }
+        workspace->vel_mag[i] = acc_peak_g * scale;
+        if (freq >= 2000.0f && freq <= 8000.0f) {
+            hf_energy += 0.5f * acc_peak_g * acc_peak_g;
+        }
+        /* Temporarily store the positive-frequency displacement coefficients. */
+        workspace->disp_time[2U * i] = -re * scale / omega;
+        workspace->disp_time[2U * i + 1U] = -im * scale / omega;
+        fft[2U * i] = im * scale;
+        fft[2U * i + 1U] = -re * scale;
+        fft[2U * (FFT_LENGTH - i)] = fft[2U * i];
+        fft[2U * (FFT_LENGTH - i) + 1U] = -fft[2U * i + 1U];
+    }
+#if defined(VB001)
+    /* CMSIS inverse FFT includes 1/N; the resulting waveform is already mm/s. */
+    arm_cfft_f32(fft_instance, fft, 1U, 1U);
+    for (uint16_t i = 0U; i < FFT_LENGTH; ++i) workspace->vel_time[i] = fft[2U * i];
+    memset(fft, 0, sizeof(workspace->fft_buffer));
+    for (uint16_t i = 1U; i < FFT_LENGTH / 2U; ++i) {
+        fft[2U * i] = workspace->disp_time[2U * i];
+        fft[2U * i + 1U] = workspace->disp_time[2U * i + 1U];
+        fft[2U * (FFT_LENGTH - i)] = fft[2U * i];
+        fft[2U * (FFT_LENGTH - i) + 1U] = -fft[2U * i + 1U];
+    }
+    arm_cfft_f32(fft_instance, fft, 1U, 1U);
+    for (uint16_t i = 0U; i < FFT_LENGTH; ++i) workspace->disp_time[i] = fft[2U * i];
+#else
+    memset(workspace->vel_time, 0, sizeof(workspace->vel_time));
+    memset(workspace->disp_time, 0, sizeof(workspace->disp_time));
+#endif
+    return sqrtf(hf_energy);
 }
 
 static void envelope_signal(const float *input, float *env_signal)
@@ -153,10 +274,36 @@ static float sideband_density(const float *spec, float shaft_freq_hz)
 {
     float carrier = order_peak(spec, shaft_freq_hz, 1.0f);
     float sideband = 0.0f;
+    int carrier_bin = (int)lroundf(shaft_freq_hz / BIN_WIDTH);
+    int used_bins[8];
+    unsigned used_count = 0U;
+
+    if (carrier < VIB_DIAGNOSTIC_MIN_VELOCITY_MM_S ||
+        !bearing_frequency_resolved(shaft_freq_hz)) return 0.0f;
 
     for (uint16_t k = 1; k <= 4U; ++k) {
-        sideband += peak_near_frequency(spec, shaft_freq_hz * (1.0f - (0.05f * (float)k)), 1);
-        sideband += peak_near_frequency(spec, shaft_freq_hz * (1.0f + (0.05f * (float)k)), 1);
+        for (int direction = -1; direction <= 1; direction += 2) {
+            int center = (int)lroundf(shaft_freq_hz *
+                (1.0f + (float)direction * 0.05f * (float)k) / BIN_WIDTH);
+            /* An overlapping search cannot distinguish a sideband from 1x. */
+            if (center >= carrier_bin - 2 && center <= carrier_bin + 2) continue;
+            float peak = 0.0f;
+            int peak_bin = -1;
+            for (int bin = center - 1; bin <= center + 1; ++bin) {
+                if (bin > 0 && bin < (int)(FFT_LENGTH / 2U) && spec[bin] > peak) {
+                    peak = spec[bin];
+                    peak_bin = bin;
+                }
+            }
+            bool already_used = false;
+            for (unsigned i = 0U; i < used_count; ++i) {
+                if (used_bins[i] == peak_bin) already_used = true;
+            }
+            if (peak_bin >= 0 && !already_used) {
+                used_bins[used_count++] = peak_bin;
+                sideband += peak;
+            }
+        }
     }
 
     return (carrier > 0.0f) ? (sideband / carrier) : 0.0f;
@@ -290,6 +437,139 @@ static uint32_t iso_analysis(float rms)
     return 4U;
 }
 
+static void monitor_alarm(VibrationMonitorState_t *state, uint32_t flag,
+                           bool set, bool clear, uint8_t *set_frames, uint8_t *clear_frames)
+{
+    *set_frames = set ? (uint8_t)(*set_frames + (*set_frames < VIB_MONITOR_PERSIST_FRAMES)) : 0U;
+    *clear_frames = clear ? (uint8_t)(*clear_frames + (*clear_frames < VIB_MONITOR_PERSIST_FRAMES)) : 0U;
+    if (*set_frames >= VIB_MONITOR_PERSIST_FRAMES) state->flags |= flag;
+    if (*clear_frames >= VIB_MONITOR_PERSIST_FRAMES) state->flags &= ~flag;
+}
+
+static bool trend_rising(const float values[4], float minimum_increase)
+{
+    return values[1] > 1.05f * values[0] && values[2] > 1.05f * values[1] &&
+           values[3] > 1.05f * values[2] &&
+           values[3] > VIB_MONITOR_TREND_SET_RATIO * values[0] &&
+           values[3] - values[0] >= minimum_increase;
+}
+
+static void monitor_clear_relative(VibrationMonitorState_t *state)
+{
+    state->flags &= ~(VIB_FLAG_HIGH_FREQUENCY_ELEVATED | VIB_FLAG_SUSTAINED_DETERIORATION);
+    state->hf_set_frames = state->hf_clear_frames = state->deterioration_clear_frames = 0U;
+    state->trend_frames = state->trend_windows = 0U;
+    state->trend_vel_sum = state->trend_hf_sum = 0.0f;
+}
+
+static void monitor_update(const VibrationAnalysisContext_t *ctx, VibrationAnalysisResult_t *result)
+{
+    if (ctx == NULL || ctx->monitor == NULL) return;
+    VibrationMonitorState_t *state = ctx->monitor;
+    if (state->axis != result->axis) {
+        memset(state, 0, sizeof(*state));
+        state->axis = result->axis;
+    }
+    float speed = result->shaft_freq_hz;
+    bool tach_stable = ctx->tach_state == NULL || ctx->tach_state->valid == 0U ||
+        (isfinite(ctx->tach_state->quality) && ctx->tach_state->quality >=
+         ((ctx->config != NULL) ? ctx->config->tach_quality_threshold : 0.55f));
+    bool stable = isfinite(speed) && speed > 0.0f && tach_stable &&
+                  isfinite(result->vel_rms) && isfinite(result->hf_acc_rms_g) &&
+                  state->previous_speed_hz > 0.0f &&
+                  fabsf(speed - state->previous_speed_hz) <= VIB_MONITOR_SPEED_TOLERANCE * state->previous_speed_hz &&
+                  fabsf(speed - state->stable_speed_hz) <= VIB_MONITOR_SPEED_TOLERANCE * state->stable_speed_hz;
+    state->previous_speed_hz = speed;
+    if (!stable) {
+        state->stable_frames = 0U;
+        state->stable_speed_hz = speed;
+        state->velocity_set_frames = state->velocity_clear_frames = 0U;
+        state->flags = 0U;
+        monitor_clear_relative(state);
+        if (state->baseline_frames < VIB_MONITOR_BASELINE_FRAMES) {
+            state->baseline_frames = 0U;
+            state->learning_vel_sum = state->learning_hf_sum = 0.0f;
+        }
+        return;
+    }
+    if (state->stable_frames < VIB_MONITOR_STABLE_FRAMES) ++state->stable_frames;
+    if (state->stable_frames < VIB_MONITOR_STABLE_FRAMES) return;
+
+    monitor_alarm(state, VIB_FLAG_EXCESSIVE_VELOCITY,
+                  result->vel_rms > ISO_LEVEL_MEDIUM, result->vel_rms < 0.8f * ISO_LEVEL_MEDIUM,
+                  &state->velocity_set_frames, &state->velocity_clear_frames);
+
+    if (state->baseline_frames < VIB_MONITOR_BASELINE_FRAMES) {
+        bool healthy = result->vel_rms <= ISO_LEVEL_MEDIUM &&
+            (result->vel_rms >= VIB_DIAGNOSTIC_MIN_VELOCITY_MM_S ||
+             result->hf_acc_rms_g >= VIB_DIAGNOSTIC_MIN_ACCEL_RMS_G) &&
+            (result->fault_flags & (VIB_FLAG_EXCESSIVE_ACCELERATION | VIB_FLAG_IMPULSIVE_VIBRATION)) == 0U;
+        bool same_speed = state->baseline_frames == 0U ||
+            fabsf(speed - state->baseline_speed_hz) <= VIB_MONITOR_SPEED_TOLERANCE * state->baseline_speed_hz;
+        if (!healthy || !same_speed) {
+            state->baseline_frames = 0U;
+            state->learning_vel_sum = state->learning_hf_sum = 0.0f;
+        } else {
+            if (state->baseline_frames == 0U) state->baseline_speed_hz = speed;
+            state->learning_vel_sum += result->vel_rms;
+            state->learning_hf_sum += result->hf_acc_rms_g;
+            if (++state->baseline_frames == VIB_MONITOR_BASELINE_FRAMES) {
+                state->baseline_vel_rms = state->learning_vel_sum / (float)VIB_MONITOR_BASELINE_FRAMES;
+                state->baseline_hf_rms_g = state->learning_hf_sum / (float)VIB_MONITOR_BASELINE_FRAMES;
+            }
+        }
+    } else if (fabsf(speed - state->baseline_speed_hz) > VIB_MONITOR_SPEED_TOLERANCE * state->baseline_speed_hz) {
+        /* Keep the commissioned reference, but don't compare another operating speed. */
+        monitor_clear_relative(state);
+    } else {
+        float hf_reference = fmaxf(state->baseline_hf_rms_g, VIB_MONITOR_HF_FLOOR_G);
+        monitor_alarm(state, VIB_FLAG_HIGH_FREQUENCY_ELEVATED,
+                      result->hf_acc_rms_g > VIB_MONITOR_HF_SET_RATIO * hf_reference,
+                      result->hf_acc_rms_g < VIB_MONITOR_HF_CLEAR_RATIO * hf_reference,
+                      &state->hf_set_frames, &state->hf_clear_frames);
+
+        state->trend_vel_sum += result->vel_rms;
+        state->trend_hf_sum += result->hf_acc_rms_g;
+        if (++state->trend_frames == VIB_MONITOR_TREND_WINDOW_FRAMES) {
+            if (state->trend_windows == 4U) {
+                memmove(state->trend_vel, &state->trend_vel[1], 3U * sizeof(float));
+                memmove(state->trend_hf, &state->trend_hf[1], 3U * sizeof(float));
+                state->trend_windows = 3U;
+            }
+            state->trend_vel[state->trend_windows] = state->trend_vel_sum / (float)VIB_MONITOR_TREND_WINDOW_FRAMES;
+            state->trend_hf[state->trend_windows++] = state->trend_hf_sum / (float)VIB_MONITOR_TREND_WINDOW_FRAMES;
+            state->trend_frames = 0U;
+            state->trend_vel_sum = state->trend_hf_sum = 0.0f;
+            if (state->trend_windows == 4U && !(state->flags & VIB_FLAG_SUSTAINED_DETERIORATION)) {
+                bool vel_rising = trend_rising(state->trend_vel, 0.5f) &&
+                    state->trend_vel[3] > VIB_MONITOR_TREND_SET_RATIO * fmaxf(state->baseline_vel_rms, 0.1f);
+                bool hf_rising = trend_rising(state->trend_hf, VIB_MONITOR_HF_FLOOR_G) &&
+                    state->trend_hf[3] > VIB_MONITOR_TREND_SET_RATIO * hf_reference;
+                if (vel_rising || hf_rising) {
+                    state->flags |= VIB_FLAG_SUSTAINED_DETERIORATION;
+                    state->deterioration_vel_reference = vel_rising ?
+                        fmaxf(state->trend_vel[0], fmaxf(state->baseline_vel_rms, 0.1f)) : 0.0f;
+                    state->deterioration_hf_reference = hf_rising ?
+                        fmaxf(state->trend_hf[0], hf_reference) : 0.0f;
+                }
+            }
+        }
+        if (state->flags & VIB_FLAG_SUSTAINED_DETERIORATION) {
+            bool recovered = (state->deterioration_vel_reference == 0.0f ||
+                result->vel_rms < VIB_MONITOR_TREND_CLEAR_RATIO * state->deterioration_vel_reference) &&
+                (state->deterioration_hf_reference == 0.0f ||
+                result->hf_acc_rms_g < VIB_MONITOR_TREND_CLEAR_RATIO * state->deterioration_hf_reference);
+            state->deterioration_clear_frames = recovered ?
+                (uint8_t)(state->deterioration_clear_frames + 1U) : 0U;
+            if (state->deterioration_clear_frames >= VIB_MONITOR_PERSIST_FRAMES) {
+                state->flags &= ~VIB_FLAG_SUSTAINED_DETERIORATION;
+                state->deterioration_clear_frames = 0U;
+            }
+        }
+    }
+    result->fault_flags |= state->flags;
+}
+
 void VibrationTachTracker_Init(VibrationTachState_t *state)
 {
     if (state != NULL) {
@@ -337,12 +617,17 @@ bool VibrationAnalyzer_Analyze(const float32_t *acc_time,
     float disp_max = -FLT_MAX;
     float acc_rms = 0.0f;
     float acc_peak = 0.0f;
+    float acc_mean = 0.0f;
+    float dynamic_acc_rms = 0.0f;
+    float dynamic_acc_peak = 0.0f;
     float vel_rms = 0.0f;
     float vel_peak = 0.0f;
     float baseline_factor = 1.0f;
     float shaft_freq_hz = FREQ_BASE;
     float tach_quality = 0.0f;
     float gear_teeth = (float)GEAR_TEETH_NUMBER;
+    float bearing_hz[4];
+    float bearing_peaks[4];
     VibrationProfileRule_t rule;
 
     if (acc_time == NULL || out_result == NULL || legacy_result == NULL || legacy_result_size_bytes < (RESULT_DATA_PER_AXIS * sizeof(USHORT))) {
@@ -375,19 +660,27 @@ bool VibrationAnalyzer_Analyze(const float32_t *acc_time,
 
     for (uint16_t i = 0; i < FFT_LENGTH; ++i) {
         float a = acc_time[i];
+        acc_mean += a;
         acc_rms += a * a;
         if (a > acc_max) acc_max = a;
         if (a < acc_min) acc_min = a;
         if (fabsf(a) > acc_peak) acc_peak = fabsf(a);
     }
     acc_rms = sqrtf(acc_rms / (float)FFT_LENGTH);
+    acc_mean /= (float)FFT_LENGTH;
 
-    vel_time[0] = 0.0f;
-    disp_time[0] = 0.0f;
-    for (uint16_t i = 1; i < FFT_LENGTH; ++i) {
-        vel_time[i] = vel_time[i - 1U] + (0.5f * (acc_time[i - 1U] + acc_time[i]) * (1.0f / FS));
-        disp_time[i] = disp_time[i - 1U] + (0.5f * (vel_time[i - 1U] + vel_time[i]) * (1.0f / FS));
+    /* Preserve raw acceleration telemetry/peak alarms, but remove the axis's
+       gravity and offset before vibration spectra and impulsiveness checks. */
+    for (uint16_t i = 0; i < FFT_LENGTH; ++i) {
+        float dynamic = acc_time[i] - acc_mean;
+        env_time[i] = dynamic;
+        dynamic_acc_rms += dynamic * dynamic;
+        if (fabsf(dynamic) > dynamic_acc_peak) dynamic_acc_peak = fabsf(dynamic);
     }
+    dynamic_acc_rms = sqrtf(dynamic_acc_rms / (float)FFT_LENGTH);
+
+    fft_magnitude_from_time(env_time, acc_mag, workspace->fft_buffer);
+    out_result->hf_acc_rms_g = velocity_from_acceleration_fft(workspace, (ctx != NULL) ? ctx->config : NULL);
 
     for (uint16_t i = 0; i < FFT_LENGTH; ++i) {
         vel_rms += vel_time[i] * vel_time[i];
@@ -397,10 +690,14 @@ bool VibrationAnalyzer_Analyze(const float32_t *acc_time,
     }
     vel_rms = sqrtf(vel_rms / (float)FFT_LENGTH);
 
-    fft_magnitude_from_time(acc_time, acc_mag, workspace->fft_buffer);
-    acceleration_spectrum_to_velocity(acc_mag, vel_mag);
-    envelope_signal(acc_time, env_time);
+    envelope_signal(env_time, env_time);
     fft_magnitude_from_time(env_time, env_mag, workspace->fft_buffer);
+    /* Bearing peaks now have physical g units rather than an N-dependent FFT sum. */
+    env_mag[0] /= (float)FFT_LENGTH;
+    for (uint16_t i = 1U; i < FFT_LENGTH / 2U; ++i) {
+        env_mag[i] *= 2.0f / (float)FFT_LENGTH;
+    }
+    env_mag[FFT_LENGTH / 2U] /= (float)FFT_LENGTH;
 
     out_result->axis = axis;
     out_result->shaft_freq_hz = shaft_freq_hz;
@@ -409,9 +706,9 @@ bool VibrationAnalyzer_Analyze(const float32_t *acc_time,
     out_result->acc_peak_g = acc_peak;
     out_result->acc_p2p_g = acc_max - acc_min;
     out_result->crest_factor = (acc_rms > 0.0f) ? (acc_peak / acc_rms) : 0.0f;
-    out_result->vel_rms = vel_rms * 1000.0f;
-    out_result->vel_peak = vel_peak * 1000.0f;
-    out_result->disp_p2p = (disp_max - disp_min) * 1000.0f;
+    out_result->vel_rms = vel_rms;
+    out_result->vel_peak = vel_peak;
+    out_result->disp_p2p = disp_max - disp_min;
     out_result->order_0p5 = order_peak(vel_mag, shaft_freq_hz, 0.5f);
     out_result->order_1 = order_peak(vel_mag, shaft_freq_hz, 1.0f);
     out_result->order_2 = order_peak(vel_mag, shaft_freq_hz, 2.0f);
@@ -423,41 +720,78 @@ bool VibrationAnalyzer_Analyze(const float32_t *acc_time,
     out_result->peak_density = peak_density_and_sort(vel_mag, workspace, out_result->sorted_peak_bins, out_result->sorted_peak_magnitudes);
     out_result->broadband_mid = mean_in_band(vel_mag, 500.0f, 2000.0f);
     out_result->broadband_hf = mean_in_band(vel_mag, 2000.0f, 8000.0f);
-    out_result->bearing_bpfo = peak_near_frequency(env_mag, g_bpfo, 1);
-    out_result->bearing_bpfi = peak_near_frequency(env_mag, g_bpfi, 1);
-    out_result->bearing_bsf = peak_near_frequency(env_mag, g_bsf, 1);
-    out_result->bearing_ftf = peak_near_frequency(env_mag, g_ftf, 1);
+    bearing_frequencies(ctx, shaft_freq_hz, bearing_hz);
+    for (uint16_t i = 0; i < 4U; ++i) {
+        bearing_peaks[i] = bearing_frequency_resolved(bearing_hz[i]) ?
+                          peak_near_frequency(env_mag, bearing_hz[i], 1) : 0.0f;
+    }
+    out_result->bearing_bpfo = bearing_peaks[0];
+    out_result->bearing_bpfi = bearing_peaks[1];
+    out_result->bearing_bsf = bearing_peaks[2];
+    out_result->bearing_ftf = bearing_peaks[3];
     out_result->envelope_kurtosis = sample_kurtosis(env_time, FFT_LENGTH);
     out_result->cepstrum_peak = cepstrum_peak(vel_mag, shaft_freq_hz, workspace);
     out_result->spectral_kurtosis = spectral_kurtosis_estimate(vel_mag);
     out_result->cyclostationary_index = out_result->sideband_density * out_result->envelope_kurtosis;
     out_result->harmonic_consistency = harmonic_consistency(out_result);
 
-    if (out_result->order_1 > rule.unbalance_threshold && out_result->order_2 < (0.5f * out_result->order_1)) {
+    bool velocity_active = out_result->vel_rms >= VIB_DIAGNOSTIC_MIN_VELOCITY_MM_S;
+    bool acceleration_active = dynamic_acc_rms >= VIB_DIAGNOSTIC_MIN_ACCEL_RMS_G;
+    float bearing_threshold_g = rule.bearing_threshold_mg * 0.001f;
+
+    if (velocity_active && out_result->order_1 > rule.unbalance_threshold && out_result->order_2 < (0.5f * out_result->order_1)) {
         out_result->fault_flags |= VIB_FLAG_UNBALANCE;
     }
-    if ((out_result->order_2 > rule.misalignment_threshold) || (out_result->sideband_density > rule.looseness_threshold)) {
+    if (velocity_active && ((out_result->order_2 > rule.misalignment_threshold) || (out_result->sideband_density > rule.looseness_threshold))) {
         out_result->fault_flags |= VIB_FLAG_MISALIGNMENT;
     }
-    if ((out_result->envelope_kurtosis > 4.5f) || (out_result->peak_density > 0.08f)) {
+    if ((velocity_active || acceleration_active) &&
+        ((out_result->envelope_kurtosis > 4.5f) || (out_result->peak_density > 0.08f))) {
         out_result->fault_flags |= VIB_FLAG_LOOSENESS;
     }
-    if ((out_result->bearing_bpfo > rule.bearing_threshold) ||
-        (out_result->bearing_bpfi > rule.bearing_threshold) ||
-        (out_result->bearing_bsf > rule.bearing_threshold) ||
-        (out_result->bearing_ftf > rule.bearing_threshold)) {
-        out_result->fault_flags |= VIB_FLAG_BEARING;
+    for (uint16_t i = 0U; i < 4U; ++i) {
+        if (acceleration_active && bearing_peak_above_background(env_mag,
+                bearing_hz[i], bearing_peaks[i], bearing_threshold_g)) {
+            out_result->fault_flags |= VIB_FLAG_BEARING;
+        }
     }
-    if ((gear_teeth > 0.0f) &&
+    if (velocity_active && (gear_teeth > 0.0f) &&
         (peak_near_frequency(vel_mag, shaft_freq_hz * gear_teeth, 2) > rule.gearmesh_threshold)) {
         out_result->fault_flags |= VIB_FLAG_GEAR_MESH;
     }
     if ((ctx != NULL) && (ctx->tach_state != NULL) && (ctx->tach_state->valid != 0U) && (ctx->tach_state->quality < 0.35f)) {
         out_result->fault_flags |= VIB_FLAG_SPEED_UNSTABLE;
     }
-    if (out_result->spectral_kurtosis > 4.0f) {
+    if (velocity_active && out_result->spectral_kurtosis > 4.0f) {
         out_result->fault_flags |= VIB_FLAG_RESONANCE;
     }
+
+    /* Match the existing configured peak-g alarm, independently for each axis. */
+    if (ctx != NULL && ctx->config != NULL &&
+        isfinite(ctx->config->alarm_threshold_g) && ctx->config->alarm_threshold_g >= 0.0f &&
+        out_result->acc_peak_g > ctx->config->alarm_threshold_g) {
+        out_result->fault_flags |= VIB_FLAG_EXCESSIVE_ACCELERATION;
+    }
+
+    /* Require measurable energy as well as impulsiveness to reject tiny noise. */
+    float dynamic_crest = dynamic_acc_rms > 0.0f ? dynamic_acc_peak / dynamic_acc_rms : 0.0f;
+    if (acceleration_active && dynamic_acc_peak >= VIB_DIAGNOSTIC_MIN_ACCEL_PEAK_G &&
+        dynamic_crest > 6.0f && out_result->envelope_kurtosis > 4.5f) {
+        out_result->fault_flags |= VIB_FLAG_IMPULSIVE_VIBRATION;
+
+        static const uint32_t bearing_flags[4] = {
+            VIB_FLAG_BEARING_OUTER_RACE, VIB_FLAG_BEARING_INNER_RACE,
+            VIB_FLAG_BEARING_ROLLING_ELEMENT, VIB_FLAG_BEARING_CAGE
+        };
+        for (uint16_t i = 0; i < 4U; ++i) {
+            if (bearing_peak_above_background(env_mag, bearing_hz[i], bearing_peaks[i],
+                                              bearing_threshold_g)) {
+                out_result->fault_flags |= VIB_FLAG_BEARING | bearing_flags[i];
+            }
+        }
+    }
+
+    monitor_update(ctx, out_result);
 
     out_result->degradation_index =
         (0.35f * (out_result->vel_rms / baseline_factor)) +
@@ -479,7 +813,7 @@ bool VibrationAnalyzer_Analyze(const float32_t *acc_time,
     legacy_result[5] = (USHORT)clampf_local(out_result->vel_peak, 0.0f, 65535.0f);
     legacy_result[6] = (USHORT)clampf_local(out_result->disp_p2p, 0.0f, 65535.0f);
     legacy_result[7] = (USHORT)clampf_local(out_result->envelope_kurtosis * 100.0f, 0.0f, 65535.0f);
-    legacy_result[8] = (USHORT)iso_analysis(out_result->vel_rms / 1000.0f);
+    legacy_result[8] = (USHORT)iso_analysis(out_result->vel_rms);
     legacy_result[9] = (USHORT)(out_result->fault_flags & 0xFFFFu);
     memcpy(&legacy_result[10], out_result->sorted_peak_bins, sizeof(out_result->sorted_peak_bins));
     memcpy(&legacy_result[10 + ((RESULT_DATA_PER_AXIS - 10) / 2)], out_result->sorted_peak_magnitudes, sizeof(out_result->sorted_peak_magnitudes));

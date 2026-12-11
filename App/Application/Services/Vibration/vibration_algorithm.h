@@ -33,21 +33,60 @@
 
 #define PI 3.14159265358979f
 
-enum {
-    VIB_FLAG_UNBALANCE      = 1u << 0,
-    VIB_FLAG_MISALIGNMENT   = 1u << 1,
-    VIB_FLAG_LOOSENESS      = 1u << 2,
-    VIB_FLAG_BEARING        = 1u << 3,
-    VIB_FLAG_GEAR_MESH      = 1u << 4,
-    VIB_FLAG_RESONANCE      = 1u << 5,
-    VIB_FLAG_SPEED_UNSTABLE = 1u << 6
-};
+/* Vibration indications only. Bits 16..31 are reserved.
+   Unsigned 32-bit constants also support future use of bit 31. */
+#define VIB_FLAG_UNBALANCE               (UINT32_C(1) << 0)
+#define VIB_FLAG_MISALIGNMENT             (UINT32_C(1) << 1)
+#define VIB_FLAG_LOOSENESS                (UINT32_C(1) << 2)
+#define VIB_FLAG_BEARING                  (UINT32_C(1) << 3)
+#define VIB_FLAG_GEAR_MESH                (UINT32_C(1) << 4)
+#define VIB_FLAG_RESONANCE                (UINT32_C(1) << 5)
+#define VIB_FLAG_SPEED_UNSTABLE           (UINT32_C(1) << 6)
+#define VIB_FLAG_EXCESSIVE_ACCELERATION   (UINT32_C(1) << 7)
+#define VIB_FLAG_IMPULSIVE_VIBRATION      (UINT32_C(1) << 8)
+#define VIB_FLAG_BEARING_OUTER_RACE       (UINT32_C(1) << 9)
+#define VIB_FLAG_BEARING_INNER_RACE       (UINT32_C(1) << 10)
+#define VIB_FLAG_BEARING_ROLLING_ELEMENT (UINT32_C(1) << 11)
+#define VIB_FLAG_BEARING_CAGE             (UINT32_C(1) << 12)
+#define VIB_FLAG_EXCESSIVE_VELOCITY       (UINT32_C(1) << 13)
+#define VIB_FLAG_HIGH_FREQUENCY_ELEVATED  (UINT32_C(1) << 14)
+#define VIB_FLAG_SUSTAINED_DETERIORATION  (UINT32_C(1) << 15)
+
+/* Caller-owned state: one instance per axis, accessed by the vibration task.
+   Baselines and trend history are learned in RAM after startup/reset. */
+typedef struct {
+    uint32_t flags;
+    float previous_speed_hz;
+    float stable_speed_hz;
+    float baseline_speed_hz;
+    float baseline_vel_rms;
+    float baseline_hf_rms_g;
+    float learning_vel_sum;
+    float learning_hf_sum;
+    float trend_vel_sum;
+    float trend_hf_sum;
+    float trend_vel[4];
+    float trend_hf[4];
+    float deterioration_vel_reference;
+    float deterioration_hf_reference;
+    uint16_t baseline_frames;
+    uint8_t stable_frames;
+    uint8_t velocity_set_frames;
+    uint8_t velocity_clear_frames;
+    uint8_t hf_set_frames;
+    uint8_t hf_clear_frames;
+    uint8_t deterioration_clear_frames;
+    uint8_t trend_frames;
+    uint8_t trend_windows;
+    char axis;
+} VibrationMonitorState_t;
 
 typedef struct {
     const VibConfig_t *config;
     const VibrationBaseline_t *baseline;
     const VibrationTachState_t *tach_state;
     float shaft_freq_hz_override;
+    VibrationMonitorState_t *monitor;
 } VibrationAnalysisContext_t;
 
 typedef struct {
@@ -77,14 +116,15 @@ typedef struct {
     float cyclostationary_index;
     float broadband_mid;
     float broadband_hf;
-    float bearing_bpfo;
+    float hf_acc_rms_g; /* 2..8 kHz acceleration band RMS for relative monitoring. */
+    float bearing_bpfo; /* Single-sided mean-removed envelope peak amplitudes, g. */
     float bearing_bpfi;
     float bearing_bsf;
     float bearing_ftf;
     float degradation_index;
     float failure_probability;
     float remaining_useful_life_hours;
-    uint32_t fault_flags;
+    uint32_t fault_flags; /* Modbus publishes low and high 16-bit words. */
     USHORT sorted_peak_bins[(RESULT_DATA_PER_AXIS - 10) / 2];
     USHORT sorted_peak_magnitudes[(RESULT_DATA_PER_AXIS - 10) / 2];
 } VibrationAnalysisResult_t;

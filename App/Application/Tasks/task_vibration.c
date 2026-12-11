@@ -287,6 +287,11 @@ static inline VibrationProcessProgress_t processVibration(void)
     enum { AXIS_RESULT_COUNT = 3 * RESULT_DATA_PER_AXIS };
 
     static uint64_t time_prev = 0U;
+    /* Caller-owned monitor state; do not share history across axes. */
+    static VibrationMonitorState_t axis_monitors[3];
+    static uint32_t monitor_generation;
+    static VibConfig_t monitor_config;
+    static bool monitor_config_valid;
     VibConfig_t vib_cfg;
     VibrationBaseline_t baseline;
     VibrationTachState_t tach_state;
@@ -332,15 +337,36 @@ static inline VibrationProcessProgress_t processVibration(void)
     VibrationModule_GetBaseline(&baseline);
     VibrationModule_GetTachState(&tach_state);
 
+    uint32_t current_monitor_generation = VibrationModule_GetMonitorGeneration();
+    if (current_monitor_generation != monitor_generation || !monitor_config_valid ||
+        memcmp(&monitor_config, &vib_cfg, sizeof(vib_cfg)) != 0) {
+        memset(axis_monitors, 0, sizeof(axis_monitors));
+        monitor_generation = current_monitor_generation;
+        monitor_config = vib_cfg;
+        monitor_config_valid = true;
+    }
+
     memset(&analysis_ctx, 0, sizeof(analysis_ctx));
     analysis_ctx.config = &vib_cfg;
     analysis_ctx.baseline = &baseline;
     analysis_ctx.tach_state = &tach_state;
     analysis_ctx.shaft_freq_hz_override = (tach_state.valid != 0U) ? 0.0f : shaft_freq_from_config_hz(&vib_cfg);
 
-    (void)VibrationAnalyzer_Analyze(raw_x, 'x', &analysis_ctx, &analysis_x, &shadow[0 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t));
-    (void)VibrationAnalyzer_Analyze(raw_y, 'y', &analysis_ctx, &analysis_y, &shadow[1 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t));
-    (void)VibrationAnalyzer_Analyze(raw_z, 'z', &analysis_ctx, &analysis_z, &shadow[2 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t));
+    analysis_ctx.monitor = &axis_monitors[0];
+    if (!VibrationAnalyzer_Analyze(raw_x, 'x', &analysis_ctx, &analysis_x, &shadow[0 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t))) {
+        /* Do not publish a partially analyzed three-axis frame. */
+        return VIB_PROCESS_PROGRESS_ERROR;
+    }
+    analysis_ctx.monitor = &axis_monitors[1];
+    if (!VibrationAnalyzer_Analyze(raw_y, 'y', &analysis_ctx, &analysis_y, &shadow[1 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t))) {
+        /* Do not publish a partially analyzed three-axis frame. */
+        return VIB_PROCESS_PROGRESS_ERROR;
+    }
+    analysis_ctx.monitor = &axis_monitors[2];
+    if (!VibrationAnalyzer_Analyze(raw_z, 'z', &analysis_ctx, &analysis_z, &shadow[2 * RESULT_DATA_PER_AXIS], RESULT_DATA_PER_AXIS * sizeof(uint16_t))) {
+        /* Do not publish a partially analyzed three-axis frame. */
+        return VIB_PROCESS_PROGRESS_ERROR;
+    }
 
     dominant_result = &analysis_x;
     if (analysis_y.vel_rms > dominant_result->vel_rms) {

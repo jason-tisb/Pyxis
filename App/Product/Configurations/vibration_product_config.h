@@ -34,3 +34,21 @@ extern SPI_HandleTypeDef hspi1;
 #define GEAR_MESH_FREQ                     (GEAR_TEETH_NUMBER * FREQ_BASE)
 
 #define ISO_CLASS                          2
+
+/* Minimum measurable vibration for noise-sensitive diagnostic heuristics.
+   These are signal qualification floors, independent of machine severity. */
+#define VIB_DIAGNOSTIC_MIN_VELOCITY_MM_S     0.1f
+#define VIB_DIAGNOSTIC_MIN_ACCEL_RMS_G       0.01f
+#define VIB_DIAGNOSTIC_MIN_ACCEL_PEAK_G      0.1f
+
+/* Relative monitoring defaults; tune against normal machine operation. */
+#define VIB_MONITOR_STABLE_FRAMES           5U
+#define VIB_MONITOR_PERSIST_FRAMES          5U
+#define VIB_MONITOR_BASELINE_FRAMES        32U
+#define VIB_MONITOR_TREND_WINDOW_FRAMES      8U
+#define VIB_MONITOR_SPEED_TOLERANCE         0.10f
+#define VIB_MONITOR_HF_SET_RATIO            2.0f
+#define VIB_MONITOR_HF_CLEAR_RATIO          1.5f
+#define VIB_MONITOR_HF_FLOOR_G              0.001f
+#define VIB_MONITOR_TREND_SET_RATIO         1.5f
+#define VIB_MONITOR_TREND_CLEAR_RATIO       1.2f
