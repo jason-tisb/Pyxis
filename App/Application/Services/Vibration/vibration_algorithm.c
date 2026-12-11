@@ -706,6 +706,14 @@ bool VibrationAnalyzer_Analyze(const float32_t *acc_time,
     out_result->acc_rms_g = acc_rms;
     out_result->acc_peak_g = acc_peak;
     out_result->acc_p2p_g = acc_max - acc_min;
+    /* VI-M3: expose the already-computed dynamic statistics, without
+     * redefining VI-M2 raw telemetry or its diagnostic thresholds. */
+    out_result->acc_mean_g = acc_mean;
+    out_result->acc_min_g = acc_min;
+    out_result->acc_max_g = acc_max;
+    out_result->dynamic_acc_rms_g = dynamic_acc_rms;
+    out_result->dynamic_acc_peak_g = dynamic_acc_peak;
+    out_result->dynamic_crest_factor = dynamic_acc_rms > 0.0f ? dynamic_acc_peak / dynamic_acc_rms : 0.0f;
     out_result->crest_factor = (acc_rms > 0.0f) ? (acc_peak / acc_rms) : 0.0f;
     out_result->vel_rms = vel_rms;
     out_result->vel_peak = vel_peak;

@@ -17,6 +17,7 @@ typedef struct {
     float32_t full_scale_g;
     uint16_t fifo_watermark;
     uint8_t fs_mode;
+    uint8_t full_scale_readback_g; /* 0 = unavailable; last successful init readback. */
     volatile uint32_t init_stage;
 } IIS3DWB_Sensor_t;
 

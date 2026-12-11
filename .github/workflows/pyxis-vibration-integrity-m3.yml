@@ -1,0 +1,20 @@
+name: Pyxis VI-M3 measurement integrity
+on:
+  push:
+    branches:
+      - feature/pyxis-vibration-integrity-m3
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native production analyzer with independent FFT adapter
+        run: python3 tests/test_pyxis_vibration_integrity_m3.py
+      - name: VI-M2 encoding regression
+        run: python3 tests/test_pyxis_vibration_encoding.py
+      - name: System command contract regression
+        run: python3 tests/test_modbus_h1_1_system_commands.py

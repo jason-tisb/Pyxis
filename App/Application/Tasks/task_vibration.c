@@ -18,6 +18,7 @@
 #include "vibration_product_config.h"
 #include "vibration_algorithm.h"
 #include "vibration_module.h"
+#include "vibration_measurement_diagnostics.h"
 
 extern osMutexId_t regbuf_mtx;
 extern const osMutexAttr_t regbuf_mtx_attr;
@@ -287,6 +288,7 @@ static inline VibrationProcessProgress_t processVibration(void)
     enum { AXIS_RESULT_COUNT = 3 * RESULT_DATA_PER_AXIS };
 
     static uint64_t time_prev = 0U;
+    static uint32_t measurement_frame_sequence = 0U;
     /* Caller-owned monitor state; do not share history across axes. */
     static VibrationMonitorState_t axis_monitors[3];
     static uint32_t monitor_generation;
@@ -404,6 +406,14 @@ static inline VibrationProcessProgress_t processVibration(void)
     memcpy(&MODBUS_INPUT_REGS[MB_REG_Z_ACC_RMS],
            &shadow[2 * RESULT_DATA_PER_AXIS],
            RESULT_DATA_PER_AXIS * sizeof(uint16_t));
+
+    /* Publish a read-only calibration block with the same three analyzed axes.
+       Sequence changes only when a complete frame is published. */
+    ++measurement_frame_sequence;
+    PyxisVibration_WriteMeasurementDiagnostics(
+        &MODBUS_INPUT_REGS[PYXIS_REG_MEASUREMENT_DIAGNOSTICS_ADDR],
+        measurement_frame_sequence, (uint16_t)g_sensor.full_scale_g,
+        (uint16_t)g_sensor.full_scale_readback_g, &analysis_x, &analysis_y, &analysis_z);
 
     MODBUS_INPUT_REGS[MB_REG_CURRENT_RPM] = scale_to_u16(tach_state.rpm_filtered, 1.0f, 0.0f, 65535.0f);
     MODBUS_INPUT_REGS[MB_REG_TACH_QUALITY] = scale_to_u16(dominant_result->tach_quality, 100.0f, 0.0f, 100.0f);

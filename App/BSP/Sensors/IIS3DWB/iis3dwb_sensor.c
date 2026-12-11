@@ -115,6 +115,7 @@ bool IIS3DWB_Sensor_Create(IIS3DWB_Sensor_t *sensor, const SensorBusPort_t *bus_
     sensor->full_scale_g = full_scale_g;
     sensor->fifo_watermark = 0U;
     sensor->fs_mode = 0U;
+    sensor->full_scale_readback_g = 0U;
     sensor->init_stage = 0U;
     g_iis3dwb_active_sensor = sensor;
     sensor->io_ctx.write_reg = iis3dwb_bus_write;
@@ -137,6 +138,7 @@ bool IIS3DWB_Sensor_Init(IIS3DWB_Sensor_t *sensor, uint16_t fifo_watermark, uint
     sensor->init_stage = 10U;
     sensor->fifo_watermark = fifo_watermark;
     sensor->fs_mode = fs_mode;
+    sensor->full_scale_readback_g = 0U;
     SensorBus_DelayMs(&sensor->bus_port, BOOT_TIME);
 
     sensor->init_stage = 20U;
@@ -167,6 +169,18 @@ bool IIS3DWB_Sensor_Init(IIS3DWB_Sensor_t *sensor, uint16_t fifo_watermark, uint
     if (iis3dwb_xl_full_scale_set(&sensor->io_ctx, fs_mode) != 0) {
         sensor->init_stage = 1042U;
         return false;
+    }
+    /* Read-only qualification evidence; do not change the existing gain or
+     * initialization policy if this diagnostic read fails. */
+    iis3dwb_fs_xl_t fs_actual;
+    if (iis3dwb_xl_full_scale_get(&sensor->io_ctx, &fs_actual) == 0) {
+        switch (fs_actual) {
+        case IIS3DWB_2g:  sensor->full_scale_readback_g = 2U; break;
+        case IIS3DWB_4g:  sensor->full_scale_readback_g = 4U; break;
+        case IIS3DWB_8g:  sensor->full_scale_readback_g = 8U; break;
+        case IIS3DWB_16g: sensor->full_scale_readback_g = 16U; break;
+        default: break;
+        }
     }
     sensor->init_stage = 43U;
     if (iis3dwb_fifo_watermark_set(&sensor->io_ctx, fifo_watermark) != 0) {

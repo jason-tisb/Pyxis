@@ -97,6 +97,14 @@ typedef struct {
     float acc_peak_g;
     float acc_p2p_g;
     float crest_factor;
+    /* Uncalibrated signed DC mean and extrema; AC stats are frame mean-removed
+       but not restricted to the configured velocity passband. */
+    float acc_mean_g;
+    float acc_min_g;
+    float acc_max_g;
+    float dynamic_acc_rms_g;
+    float dynamic_acc_peak_g;
+    float dynamic_crest_factor;
     float vel_rms;
     float vel_peak;
     float disp_p2p;
